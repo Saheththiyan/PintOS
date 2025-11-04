@@ -4,6 +4,7 @@
 #include <debug.h>
 #include <list.h>
 #include <stdint.h>
+#include "threads/synch.h"
 
 /* States in a thread's life cycle. */
 enum thread_status
@@ -96,6 +97,23 @@ struct thread
 #ifdef USERPROG
     /* Owned by userprog/process.c. */
     uint32_t *pagedir;                  /* Page directory. */
+    
+    /* Process management. */
+    int exit_status;                    /* Exit status. */
+    struct thread *parent;              /* Parent process. */
+    struct list children;               /* List of child processes. */
+    struct list_elem child_elem;        /* List element for parent's children list. */
+    
+    struct semaphore wait_sema;         /* Semaphore for wait synchronization. */
+    struct semaphore load_sema;         /* Semaphore for load synchronization. */
+    bool load_success;                  /* Whether load was successful. */
+    bool waited_on;                     /* Whether parent has already waited. */
+    bool exited;                        /* Whether process has exited. */
+    
+    /* File descriptor table. */
+    struct list fd_table;               /* List of file descriptors. */
+    int next_fd;                        /* Next file descriptor number. */
+    struct file *executable;            /* Executable file. */
 #endif
 
     /* Owned by thread.c. */
@@ -122,6 +140,7 @@ void thread_unblock (struct thread *);
 struct thread *thread_current (void);
 tid_t thread_tid (void);
 const char *thread_name (void);
+struct thread *thread_get_by_tid (tid_t tid);
 
 void thread_exit (void) NO_RETURN;
 void thread_yield (void);

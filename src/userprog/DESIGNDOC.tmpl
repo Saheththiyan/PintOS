@@ -1,0 +1,226 @@
+             +--------------------------+
+        	     | 		CS 318		|
+             | PROJECT 2: USER PROGRAMS	|
+             | 	   DESIGN DOCUMENT      	|
+             +--------------------------+
+
+---- GROUP ----
+
+>> Fill in the names and email addresses of your group members.
+
+FirstName LastName <email@domain.example>
+FirstName LastName <email@domain.example>
+FirstName LastName <email@domain.example>
+
+---- PRELIMINARIES ----
+
+>> If you have any preliminary comments on your submission, notes for the
+>> TAs, or extra credit, please give them here.
+
+>> Please cite any offline or online sources you consulted while
+>> preparing your submission, other than the Pintos documentation, course
+>> text, lecture notes, and course staff.
+
+		   ARGUMENT PASSING
+		   ================
+
+---- DATA STRUCTURES ----
+
+>> A1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+I added the following fields (in `struct thread` under `#ifdef USERPROG`) and supporting types:
+
+- `uint32_t *pagedir;` — process page directory.
+- `int exit_status;` — exit code to be reported to parent.
+- `struct thread *parent;` — pointer to parent thread.
+- `struct list children;` — per-process list of child threads.
+- `struct list_elem child_elem;` — element to link the child into the parent's children list.
+- `struct semaphore wait_sema;` — synchronization for parent waiting on child exit.
+- `struct semaphore load_sema;` — synchronization for exec/load completion (child -> parent).
+- `bool load_success;` — result of load(), communicated to the parent.
+- `bool waited_on;` — prevents double-waiting by parent.
+- `bool exited;` — indicates child already exited.
+- `struct list fd_table;` — per-process file-descriptor list.
+- `int next_fd;` — next available fd number (0/1 reserved for stdin/stdout).
+- `struct file *executable;` — open file object for the running executable.
+
+Also added: `struct fd_entry { struct list_elem elem; int fd; struct file *file; }` and a helper `struct thread *thread_get_by_tid(tid_t tid);` which searches `all_list` for a given TID (with interrupts disabled).
+
+---- ALGORITHMS ----
+
+>> A2: Briefly describe how you implemented argument parsing.  How do
+>> you arrange for the elements of argv[] to be in the right order?
+>> How do you avoid overflowing the stack page?
+
+I parsed the command line with `strtok_r()` in `start_process()` to separate the program name and its arguments. During loading I built the initial user stack in three phases:
+
+1. Copy each argument's bytes onto the stack (strings pushed first). Record their user-space addresses in a small kernel array.
+2. Word-align the stack pointer to the required alignment boundary.
+3. Push the saved argv pointers in reverse so that when the user program starts, `argv[0]..argv[argc-1]` appear in increasing addresses, then push `argc` and a fake return address.
+
+To avoid overflowing the initial user stack page, we compute and check the total space required before committing, and fail the load if the provided stack space is insufficient. The loader sets the initial `esp` and we ensure all pushes remain within that page.
+
+---- RATIONALE ----
+
+>> A3: Why does Pintos implement strtok_r() but not strtok()?
+
+`strtok_r()` is reentrant and thread-safe because it stores parsing state in a caller-provided pointer; `strtok()` uses global state and would be unsafe in kernel code that may be preempted or reentered. The reentrant variant avoids hidden shared state.
+
+>> A4: In Pintos, the kernel separates commands into a executable name
+>> and arguments.  In Unix-like systems, the shell does this
+>> separation.  Identify at least two advantages of the Unix approach.
+
+Advantages:
+
+- The shell can perform quoting, escaping, and I/O redirection before invoking `exec`, keeping parsing policy in user-space.
+- Modularity: kernels can keep `exec` simple; user-space shells can implement advanced features (pipes, globbing) without kernel changes.
+
+		     SYSTEM CALLS
+		     ============
+
+---- DATA STRUCTURES ----
+
+>> B1: Copy here the declaration of each new or changed `struct' or
+>> `struct' member, global or static variable, `typedef', or
+>> enumeration.  Identify the purpose of each in 25 words or less.
+
+See A1 for `struct thread` additions. Additional globals:
+
+- `struct lock filesys_lock;` — a global lock used to serialize filesystem operations from syscall handlers.
+
+`fd_entry` (per-process list elements) map fd → file for the process; `next_fd` supplies per-process fd numbers.
+
+>> B2: Describe how file descriptors are associated with open files.
+>> Are file descriptors unique within the entire OS or just within a
+>> single process?
+
+File descriptors are unique only within a process. `open()` allocates an `fd_entry` with the next available fd (from `cur->next_fd`) and inserts it into `cur->fd_table`. `close()` finds the `fd_entry` in the calling process' `fd_table`, calls `file_close()` on the stored `struct file *`, and removes the entry.
+
+---- ALGORITHMS ----
+
+>> B3: Describe your code for reading and writing user data from the
+>> kernel.
+
+We implement small helpers:
+
+- `get_user()` / `put_user()` to safely read/write a single byte from/to user space, handling faults and returning error indicators rather than letting the kernel panic.
+- `validate_user_ptr()` checks that a pointer is non-NULL, in user space (below `PHYS_BASE`), and mapped in the process' page directory (`pagedir_get_page()`).
+- For buffers that span pages we validate each touched page once (per-page validation) before copying. This prevents kernel page faults from bad user pointers.
+
+Filesystem syscalls validate pointers first and then acquire `filesys_lock` for the filesystem operations to avoid holding the lock while validating.
+
+>> B4: Suppose a system call causes a full page (4,096 bytes) of data
+>> to be copied from user space into the kernel.  What is the least
+>> and the greatest possible number of inspections of the page table
+>> (e.g. calls to pagedir_get_page()) that might result?  What about
+>> for a system call that only copies 2 bytes of data?  Is there room
+>> for improvement in these numbers, and how much?
+
+The per-page validation strategy yields the following counts:
+
+- 4,096-byte copy: 1 `pagedir_get_page()` (we validate the mapped page once) — both least and greatest are 1 under our approach.
+- 2-byte copy: 1 `pagedir_get_page()` if both bytes are on the same page; if the two bytes cross a page boundary the worst-case is 2 inspections. This implementation avoids per-byte checks.
+
+Improvements are possible by batching validations for many consecutive pages or by using page-fault handling to avoid manual checks; such improvements trade complexity for performance.
+
+>> B5: Briefly describe your implementation of the "wait" system call
+>> and how it interacts with process termination.
+
+`process_execute()` creates the child thread and uses `thread_get_by_tid()` to obtain the child's `struct thread *`. The parent immediately inserts the child into `cur->children` and `sema_down(&child->load_sema)` to wait for load to finish (so `exec` only returns after load attempt). The child sets `load_success` and `sema_up(&cur->load_sema)` after `load()` returns.
+
+`process_wait(tid)` locates the child in the parent's `children` list and, if present and not already waited on, sets `child->waited_on = true`. If the child has not yet exited the parent `sema_down(&child->wait_sema)` and blocks until the child calls `sema_up(&child->wait_sema)` in `process_exit()`. After waking the parent reads `child->exit_status`, removes the child from the list, and frees the child's `struct thread` page.
+
+This handshake prevents races (parent waiting before child loaded) and ensures the child's exit status and resources are delivered to the parent exactly once.
+
+>> B6: Any access to user program memory at a user-specified address
+>> can fail due to a bad pointer value.  Such accesses must cause the
+>> process to be terminated.  System calls are fraught with such
+>> accesses, e.g. a "write" system call requires reading the system
+>> call number from the user stack, then each of the call's three
+>> arguments, then an arbitrary amount of user memory, and any of
+>> these can fail at any point.  This poses a design and
+>> error-handling problem: how do you best avoid obscuring the primary
+>> function of code in a morass of error-handling?  Furthermore, when
+>> an error is detected, how do you ensure that all temporarily
+>> allocated resources (locks, buffers, etc.) are freed?  In a few
+>> paragraphs, describe the strategy or strategies you adopted for
+>> managing these issues.  Give an example.
+
+Strategy summary:
+
+- Centralize validation: pointer checks and single-byte safe-access helpers keep the syscall code uncluttered.
+- Acquire resources (locks, buffers) only after validating inputs where possible; use a single cleanup path (common `exit` or `cleanup` block) to free resources if validation fails.
+- Example: `sys_write(fd, buf, size)` validates `buf` pages first; on validation failure it calls `sys_exit(-1)` (which performs full process cleanup). If validation succeeds we acquire `filesys_lock`, perform `file_write()`, then release the lock. Any early returns follow the same cleanup path.
+
+---- SYNCHRONIZATION ----
+
+>> B7: The "exec" system call returns -1 if loading the new executable
+>> fails, so it cannot return before the new executable has completed
+>> loading.  How does your code ensure this?  How is the load
+>> success/failure status passed back to the thread that calls "exec"?
+
+We use a semaphore handshake: parent calls `process_execute()` which `thread_create()`s the child and immediately obtains the child's `struct thread *` (via `thread_get_by_tid()`) and inserts it into `cur->children`. The parent then `sema_down(&child->load_sema)`. The child executes `start_process()`, calls `load()`, sets `cur->load_success = success`, and `sema_up(&cur->load_sema)` to wake the parent. The parent inspects `child->load_success` and returns the appropriate tid or -1.
+
+>> B8: Consider parent process P with child process C.  How do you
+>> ensure proper synchronization and avoid race conditions when P
+>> calls wait(C) before C exits?  After C exits?  How do you ensure
+>> that all resources are freed in each case?  How about when P
+>> terminates without waiting, before C exits?  After C exits?  Are
+>> there any special cases?
+
+Answers summary:
+
+- P waits before C exits: `wait()` sets `waited_on` and blocks on `child->wait_sema` until the child exits and `sema_up`'s. On wake parent reads exit status and frees the child's struct.
+- P waits after C exits: `wait()` sees `exited == true` and immediately returns the exit status, removes the child from the list, and frees the child's struct.
+- P terminates without waiting: when the parent exits we iterate its `children` list and clear parent pointers (or handle orphan semantics). Children continue running; if a child has no parent the scheduler is allowed to free its thread struct when it dies (we only defer free while a valid parent exists).
+- Special cases: double-wait is prevented by `waited_on` flag. `wait()` returns -1 if the TID is not a child or has already been waited on.
+
+---- RATIONALE ----
+
+>> B9: Why did you choose to implement access to user memory from the
+>> kernel in the way that you did?
+
+Because correctness and simplicity are paramount for this assignment: per-page validation plus small safe byte-access helpers allows straightforward reasoning about faults and avoids kernel panics from bad user pointers. This approach is easy to audit and sufficiently efficient for the scale of this project.
+
+>> B10: What advantages or disadvantages can you see to your design
+>> for file descriptors?
+
+Advantages:
+
+- Per-process tables are simple to implement and to free at exit.
+- The mapping is easy to reason about and prevents accidental global fd collisions.
+
+Disadvantages:
+
+- Sharing file descriptors across processes (when desired) requires explicit duplication or descriptor transfer semantics.
+
+>> B11: The default tid_t to pid_t mapping is the identity mapping.
+>> If you changed it, what advantages are there to your approach?
+
+We kept the identity mapping (tid==pid) for simplicity — it's sufficient for the project's needs and avoids extra lookup tables.
+
+			   SURVEY QUESTIONS
+			   ================
+
+Answering these questions is optional, but it will help us improve the
+course in future quarters.  Feel free to tell us anything you
+want--these questions are just to spur your thoughts.  You may also
+choose to respond anonymously in the course evaluations at the end of
+the quarter.
+
+>> In your opinion, was this assignment, or any one of the three problems
+>> in it, too easy or too hard?  Did it take too long or too little time?
+
+>> Did you find that working on a particular part of the assignment gave
+>> you greater insight into some aspect of OS design?
+
+>> Is there some particular fact or hint we should give students in
+>> future quarters to help them solve the problems?  Conversely, did you
+>> find any of our guidance to be misleading?
+
+>> Do you have any suggestions for the TAs to more effectively assist
+>> students, either for future quarters or the remaining projects?
+
+>> Any other comments?

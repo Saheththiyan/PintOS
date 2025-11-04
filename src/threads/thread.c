@@ -249,6 +249,27 @@ thread_name (void)
   return thread_current ()->name;
 }
 
+/* Returns the thread with the given TID, or NULL if not found. */
+struct thread *
+thread_get_by_tid (tid_t tid)
+{
+  struct list_elem *e;
+  enum intr_level old_level = intr_disable ();
+  
+  for (e = list_begin (&all_list); e != list_end (&all_list); e = list_next (e))
+  {
+    struct thread *t = list_entry (e, struct thread, allelem);
+    if (t->tid == tid)
+    {
+      intr_set_level (old_level);
+      return t;
+    }
+  }
+  
+  intr_set_level (old_level);
+  return NULL;
+}
+
 /* Returns the running thread.
    This is running_thread() plus a couple of sanity checks.
    See the big comment at the top of thread.h for details. */
@@ -464,6 +485,23 @@ init_thread (struct thread *t, const char *name, int priority)
   t->priority = priority;
   t->magic = THREAD_MAGIC;
 
+#ifdef USERPROG
+  /* Initialize user program fields. */
+  t->exit_status = 0;
+  /* Set parent only for new threads, not for initial thread. */
+  struct thread *cur = running_thread ();
+  t->parent = (cur != NULL && cur->magic == THREAD_MAGIC) ? cur : NULL;
+  list_init (&t->children);
+  sema_init (&t->wait_sema, 0);
+  sema_init (&t->load_sema, 0);
+  t->load_success = false;
+  t->waited_on = false;
+  t->exited = false;
+  list_init (&t->fd_table);
+  t->next_fd = 2;  /* 0 and 1 are reserved for stdin and stdout */
+  t->executable = NULL;
+#endif
+
   old_level = intr_disable ();
   list_push_back (&all_list, &t->allelem);
   intr_set_level (old_level);
@@ -538,7 +576,11 @@ thread_schedule_tail (struct thread *prev)
   if (prev != NULL && prev->status == THREAD_DYING && prev != initial_thread) 
     {
       ASSERT (prev != cur);
-      palloc_free_page (prev);
+#ifdef USERPROG
+      /* Don't free if parent needs to wait on us. */
+      if (prev->parent == NULL)
+#endif
+        palloc_free_page (prev);
     }
 }
 
